@@ -72,12 +72,22 @@ Lidarr does not wait for it. Checked against the Lidarr source at tag `v3.1.3.49
 
 - The metadata-refresh event hands handlers the refresh's in-memory `Added` album instances
   (`RefreshEntityServiceBase` passes `sortedChildren.Added` to `PublishChildrenUpdatedEvent`).
-  `AlbumAddedService` reads the `Monitored` flag on those instances, not the database, and
-  caches the ids of the monitored ones. The plugin writes the database row and updates the
-  instance it was handed, so whether Lidarr's own handler sees the unmonitor depends on
-  handler order and on whether it holds a different, stale copy of the album. On the
-  metadata-profile-switch path the plugin's unmonitor can miss the instances Lidarr goes on
-  to search.
+  When `RefreshAlbumService` has already fired `AlbumUpdatedEvent` and the plugin persisted
+  `Monitored = false`, that subsequent `AlbumInfoRefreshedEvent` still carries the stale
+  in-memory `Album` object with `Monitored = true`. Before track matching or provenance checks,
+  `EagerSingleUnmonitorService` reloads the persisted album via `IAlbumService.GetAlbum`: when
+  the database already shows `Monitored = false`, it syncs `single.Monitored = false` on the
+  stale in-memory instance, logs at `Debug` (`reason=already-unmonitored-in-db`), and exits
+  without redundant matching or a false `reason=user-remonitored` log. `SingleCleanupService`
+  similarly syncs `importedSingle.Monitored` from the freshly read database rows during
+  import-time self-checks and re-checks persisted state before treating a standing
+  `PluginUnmonitored` row as a user re-monitor.
+- Even with that sync, the broader Lidarr-side ordering limitations remain (#76):
+  `AlbumAddedService` reads the `Monitored` flag on the event's in-memory instances, not the
+  database, and caches the ids of the monitored ones. Whether `AlbumAddedService` sees the
+  unmonitor still depends on handler order and on whether it holds a different, stale copy of
+  the album. On the metadata-profile-switch path the plugin's unmonitor can still miss the
+  instances Lidarr goes on to search.
 - `AlbumAddedService.SearchForRecentlyAdded` then pushes an `AlbumSearchCommand` for those
   cached ids. Nothing on that path re-checks the monitored flag, and
   `MonitoredAlbumSpecification` explicitly skips its monitored check during a search, so a
@@ -234,9 +244,69 @@ lasts only while the single stays monitored: if it is unmonitored again by hand,
 `Unmonitor` row makes it plugin-unmonitored once more and the leak backstop applies.
 
 A `UserRemonitor` row lasts until another plugin row supersedes it. Unmonitoring the single
-again by hand writes no plugin row, so the plugin keeps leaving the single alone. There is no
-setting or UI action to hand it back to the plugin; the only way is to delete the plugin's
-History rows for that album from Lidarr's database.
+again by hand writes no plugin row, so the plugin keeps leaving the single alone.
+
+#### Clearing protection (`UniqueSinglesClearRemonitor` command, #78)
+
+To hand a protected release back to normal UniqueSingles evaluation without editing `lidarr.db`,
+trigger the manual `UniqueSinglesClearRemonitor` command via Lidarr's API
+(`POST /api/v1/command`). The command is not scheduled automatically, is **append-only** (it
+writes a `Plugin=UniqueSingles`, `Action=UserRemonitorCleared` History row that supersedes the
+earlier `UserRemonitor` or standing `Unmonitor` row while keeping the full audit trail), and
+**never unmonitors releases or deletes files directly** — the release is simply evaluated normally
+again on the next scan or lifecycle event.
+
+> **Warning:** Normal evaluation on the next scan or import **will unmonitor and delete downloaded
+> files** for any monitored single that is redundant under your cleanup settings. Prefer targeted
+> `albumId` / `albumIds` over `clearAll: true` — running `clearAll: true` removes protection across
+> all protected singles and can lead to bulk deletions on the next scheduled scan (there is no dry
+> run).
+
+Safety rules:
+
+- **Explicit target required**: if neither `albumId` (`> 0`), `albumIds` (non-empty), nor
+  `clearAll: true` is provided, the command does nothing (no-op).
+- **Protected releases only**: a `UserRemonitorCleared` row is written only when the album's
+  current provenance is `UserRemonitored`, or when the album is monitored with standing
+  `PluginUnmonitored` provenance. Unprotected albums and unmonitored plugin-unmonitored albums
+  (whose `Unmonitor` row is needed by the leak backstop) are skipped. Note that clearing a
+  `UserRemonitored` single that is already unmonitored sets provenance to `None`, so neither the
+  cleanup path (`already-unmonitored`) nor the leak backstop will act on it unless it is monitored
+  again.
+- **Singles-only scan for `clearAll`**: `clearAll: true` only inspects `Single` releases (since
+  plugin rows are only written for singles) and aborts early if History lookups fail repeatedly
+  (`Unknown` provenance).
+- **Fail closed on unreadable history**: if provenance is `Unknown`, the command never overwrites
+  it and records a failure for that album.
+
+Examples (`POST /api/v1/command` with `X-Api-Key` and `Content-Type: application/json`):
+
+Single album:
+
+```json
+{
+  "name": "UniqueSinglesClearRemonitor",
+  "albumId": 1234
+}
+```
+
+Multiple albums:
+
+```json
+{
+  "name": "UniqueSinglesClearRemonitor",
+  "albumIds": [1234, 5678]
+}
+```
+
+All protected releases across the library:
+
+```json
+{
+  "name": "UniqueSinglesClearRemonitor",
+  "clearAll": true
+}
+```
 
 Plugin rows are found by their `Plugin`/`Action` Data keys. Lidarr stores History Data as JSON
 with a camelCase key policy, so rows read back from the database carry `plugin`/`action`; the

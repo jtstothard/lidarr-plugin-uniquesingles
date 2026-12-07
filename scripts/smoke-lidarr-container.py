@@ -25,6 +25,7 @@ PLUGIN_SUBDIR = "plugins/jtstothard/lidarr-plugin-uniquesingles"
 NOTIFICATION = "UniqueSinglesNotification"
 METADATA = "UniqueSinglesScanTask"
 SCAN_COMMAND = "UniqueSinglesScan"
+CLEAR_REMONITOR_COMMAND = "UniqueSinglesClearRemonitor"
 # Log lines that indicate the plugin (or its DI graph) failed, whatever the level.
 PLUGIN_FAILURE = re.compile(
     r"UniqueSingles|Unique Singles|DryIoc|Unable to resolve|Failed to load plugin", re.I
@@ -162,11 +163,24 @@ class Smoke:
                 time.sleep(2)
             self.check(status == "completed", f"scan command {status}: {message}")
 
+        code, clear_cmd = self.api("POST", "command", {"name": CLEAR_REMONITOR_COMMAND, "albumIds": [999999]})
+        if self.check(code in (200, 201) and isinstance(clear_cmd, dict), f"queue {CLEAR_REMONITOR_COMMAND} (HTTP {code})"):
+            status, message = None, None
+            deadline = time.time() + 60
+            while time.time() < deadline:
+                _, c = self.api("GET", f"command/{clear_cmd['id']}")
+                status, message = (c or {}).get("status"), (c or {}).get("message")
+                if status in ("completed", "failed", "aborted", "cancelled", "orphaned"):
+                    break
+                time.sleep(2)
+            self.check(status == "completed", f"clear-remonitor command {status}: {message}")
+
         time.sleep(2)  # let the logger flush
         lines = self.log_lines()
         self.check(any("Registered scheduled task" in l and "UniqueSinglesScanCommand" in l for l in lines),
                    "scheduler registered the Unique Singles scan")
         self.check(any("UniqueSingles scan complete:" in l for l in lines), "scan logged its completion")
+        self.check(any("UniqueSingles clear-remonitor complete:" in l for l in lines), "clear-remonitor logged its completion")
         bad = [l for l in lines if LEVEL.search(l) and not NETWORK_NOISE.search(l)
                and (PLUGIN_FAILURE.search(l) or "|Fatal|" in l)]
         self.check(not bad, "no plugin-related warning/error and no fatal line in the host log")
