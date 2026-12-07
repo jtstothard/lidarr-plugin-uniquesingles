@@ -220,6 +220,54 @@ public class UniqueSinglesClearRemonitorCommandTests
     }
 
     [Fact]
+    public void Execute_ClearAll_SkipsNonSinglesWithoutQueryingHistory()
+    {
+        var artist = Artist(42, "Artist");
+        var studioAlbum = new Album { Id = 100, Title = "LP", AlbumType = "Album", Monitored = true, Artist = artist };
+        var ep = new Album { Id = 101, Title = "EP", AlbumType = "EP", Monitored = true, Artist = artist };
+        var protectedSingle = Single(200, "Protected Single", monitored: true, artist: artist);
+        var albumService = new StubAlbumService(studioAlbum, ep, protectedSingle);
+        var history = new StubHistoryRecorder();
+        history.Provenance[100] = UnmonitorProvenance.UserRemonitored;
+        history.Provenance[200] = UnmonitorProvenance.UserRemonitored;
+        using var logger = new TestLogger();
+        var service = new UniqueSinglesClearRemonitorCommandService(albumService, new StubArtistService(artist), history, logger.Logger);
+        var command = new UniqueSinglesClearRemonitorCommand { ClearAll = true };
+
+        service.Execute(command);
+
+        Assert.Equal(new[] { 200 }, history.Cleared.Select(c => c.AlbumId).ToArray());
+        Assert.Contains("1 release(s) (0 skipped, 0 failed)", command.CompletionMessage);
+    }
+
+    [Fact]
+    public void Execute_ClearAll_AbortsEarlyAfterConsecutiveUnknownFailures()
+    {
+        var artist = Artist(42, "Artist");
+        var singles = Enumerable.Range(200, 8)
+            .Select(id => Single(id, $"Single {id}", monitored: true, artist: artist))
+            .ToArray();
+        var albumService = new StubAlbumService(singles);
+        var history = new StubHistoryRecorder();
+        foreach (var s in singles)
+        {
+            history.Provenance[s.Id] = UnmonitorProvenance.Unknown;
+        }
+
+        using var logger = new TestLogger();
+        var service = new UniqueSinglesClearRemonitorCommandService(albumService, new StubArtistService(artist), history, logger.Logger);
+        var command = new UniqueSinglesClearRemonitorCommand { ClearAll = true };
+
+        service.Execute(command);
+
+        Assert.Empty(history.Cleared);
+        Assert.Contains("Aborted clear-remonitor early", command.CompletionMessage);
+        Assert.Contains("5 failed", command.CompletionMessage);
+        Assert.True(logger.HasLogAtLevel("Warn", "reason=consecutive-unknown-abort"));
+        Assert.True(logger.HasLogAtLevel("Info", "abortedEarly=True"));
+    }
+
+    [Fact]
     public void Execute_UnknownProvenance_NeverOverwritesAndRecordsFailure()
     {
         var artist = Artist(42, "Artist");

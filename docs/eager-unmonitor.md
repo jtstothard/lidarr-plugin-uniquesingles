@@ -256,6 +256,12 @@ earlier `UserRemonitor` or standing `Unmonitor` row while keeping the full audit
 **never unmonitors releases or deletes files directly** — the release is simply evaluated normally
 again on the next scan or lifecycle event.
 
+> **Warning:** Normal evaluation on the next scan or import **will unmonitor and delete downloaded
+> files** for any monitored single that is redundant under your cleanup settings. Prefer targeted
+> `albumId` / `albumIds` over `clearAll: true` — running `clearAll: true` removes protection across
+> all protected singles and can lead to bulk deletions on the next scheduled scan (there is no dry
+> run).
+
 Safety rules:
 
 - **Explicit target required**: if neither `albumId` (`> 0`), `albumIds` (non-empty), nor
@@ -263,7 +269,13 @@ Safety rules:
 - **Protected releases only**: a `UserRemonitorCleared` row is written only when the album's
   current provenance is `UserRemonitored`, or when the album is monitored with standing
   `PluginUnmonitored` provenance. Unprotected albums and unmonitored plugin-unmonitored albums
-  (whose `Unmonitor` row is needed by the leak backstop) are skipped.
+  (whose `Unmonitor` row is needed by the leak backstop) are skipped. Note that clearing a
+  `UserRemonitored` single that is already unmonitored sets provenance to `None`, so neither the
+  cleanup path (`already-unmonitored`) nor the leak backstop will act on it unless it is monitored
+  again.
+- **Singles-only scan for `clearAll`**: `clearAll: true` only inspects `Single` releases (since
+  plugin rows are only written for singles) and aborts early if History lookups fail repeatedly
+  (`Unknown` provenance).
 - **Fail closed on unreadable history**: if provenance is `Unknown`, the command never overwrites
   it and records a failure for that album.
 

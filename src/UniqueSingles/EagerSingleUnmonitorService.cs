@@ -175,12 +175,9 @@ public class EagerSingleUnmonitorService : IEagerSingleUnmonitorService,
                 var provenance = _historyRecorder.GetProvenance(album.Id);
                 if (provenance == UnmonitorProvenance.PluginUnmonitored)
                 {
-                    if (!TryReloadPersistedAlbum(null, album, "album-edited", out var persisted))
-                    {
-                        return;
-                    }
-
-                    if (persisted != null && !persisted.Monitored)
+                    if (TryReloadPersistedAlbum(null, album, "album-edited", out var persisted)
+                        && persisted != null
+                        && !persisted.Monitored)
                     {
                         album.Monitored = false;
                         _logger.Debug(
@@ -360,9 +357,8 @@ public class EagerSingleUnmonitorService : IEagerSingleUnmonitorService,
 
         // The single is confirmed monitored here, so a standing plugin Unmonitor row means the
         // user re-monitored it and its UserRemonitor row is missing; it is protected the same way.
-        var monitoredNow = persisted?.Monitored ?? single.Monitored;
         var provenance = _historyRecorder.GetProvenance(single.Id);
-        if (provenance.ProtectsRelease(monitoredNow))
+        if (provenance.ProtectsRelease(monitored: true))
         {
             _logger.Info(
                 "UniqueSingles eager keep: user re-monitored this single after the plugin unmonitored it. artistId={0} artist='{1}' singleId={2} single='{3}' provenance={4} reason=user-remonitored",

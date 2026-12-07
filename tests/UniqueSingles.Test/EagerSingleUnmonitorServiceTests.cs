@@ -991,6 +991,34 @@ public class EagerSingleUnmonitorServiceTests
         Assert.True(logger.HasLogAtLevel("Debug", "reason=already-unmonitored-in-db"));
     }
 
+    [Fact]
+    public void AlbumEditedEvent_GetAlbumThrowsOnRemonitor_FallsThroughAndRecordsUserRemonitor()
+    {
+        // Fail safe: if the DB reload throws during an explicit re-monitor, still record
+        // UserRemonitor so the user's choice stays protected even if they later unmonitor it.
+        var artist = Artist();
+        var album = DownloadedAlbum();
+        var single = Single(200, "Hit Single", monitored: true);
+        single.Artist = artist;
+        var albumService = new RecordingAlbumService(album, single) { ThrowOnGetAlbum = true };
+        var trackService = new RecordingTrackService()
+            .WithTracks(album.Id, Track("Hit", 180000, "shared-recording-mbid", fileId: 11))
+            .WithTracks(single.Id, Track("Hit", 180000, "shared-recording-mbid", fileId: 0));
+        var historyRecorder = new RecordingHistoryRecorder();
+        historyRecorder.Provenance[single.Id] = UnmonitorProvenance.PluginUnmonitored;
+        using var logger = new TestLogger();
+        var service = CreateService(albumService, trackService, historyRecorder, artist, new(), new(), logger: logger);
+
+        service.Handle(new AlbumEditedEvent(single, single));
+
+        Assert.True(single.Monitored);
+        Assert.Single(historyRecorder.UserRemonitors);
+        Assert.Equal(UnmonitorProvenance.UserRemonitored, historyRecorder.GetProvenance(single.Id));
+        Assert.Empty(albumService.SetMonitoredCalls);
+        Assert.True(logger.HasLogAtLevel("Warn", "reason=album-reload-failed"));
+        Assert.True(logger.HasLogAtLevel("Info", "reason=user-remonitored"));
+    }
+
     // ── Test seams ───────────────────────────────────────────────────────────
 
     private static (RecordingAlbumService AlbumService, RecordingTrackService TrackService, RecordingHistoryRecorder HistoryRecorder, EagerSingleUnmonitorService Service) Setup(

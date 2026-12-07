@@ -17,6 +17,8 @@ namespace NzbDrone.Core.Plugins;
 /// </summary>
 public class UniqueSinglesClearRemonitorCommandService : IExecute<UniqueSinglesClearRemonitorCommand>
 {
+    private const int MaxConsecutiveUnknownFailures = 5;
+
     private readonly IAlbumService _albumService;
     private readonly IArtistService _artistService;
     private readonly ICleanupHistoryRecorder _historyRecorder;
@@ -55,6 +57,8 @@ public class UniqueSinglesClearRemonitorCommandService : IExecute<UniqueSinglesC
         var skipped = 0;
         var failed = 0;
 
+        var abortedEarly = false;
+
         if (command.ClearAll)
         {
             List<Album> allAlbums;
@@ -69,14 +73,34 @@ public class UniqueSinglesClearRemonitorCommandService : IExecute<UniqueSinglesC
                 throw;
             }
 
+            var consecutiveUnknowns = 0;
             foreach (var album in allAlbums)
             {
-                if (album == null)
+                if (album == null || !IsSingle(album))
                 {
                     continue;
                 }
 
-                ProcessAlbum(album, scope, ref cleared, ref skipped, ref failed);
+                var wasUnknown = ProcessAlbum(album, scope, ref cleared, ref skipped, ref failed);
+                if (wasUnknown)
+                {
+                    consecutiveUnknowns++;
+                    if (consecutiveUnknowns >= MaxConsecutiveUnknownFailures)
+                    {
+                        abortedEarly = true;
+                        _logger.Warn(
+                            "UniqueSingles clear-remonitor aborted early: {0} consecutive Unknown provenance lookups in clearAll; History table may be unavailable. cleared={1} skipped={2} failed={3} reason=consecutive-unknown-abort",
+                            consecutiveUnknowns,
+                            cleared,
+                            skipped,
+                            failed);
+                        break;
+                    }
+                }
+                else
+                {
+                    consecutiveUnknowns = 0;
+                }
             }
         }
         else
@@ -121,20 +145,28 @@ public class UniqueSinglesClearRemonitorCommandService : IExecute<UniqueSinglesC
         }
 
         _logger.Info(
-            "UniqueSingles clear-remonitor complete: scope={0} cleared={1} skipped={2} failed={3}",
+            "UniqueSingles clear-remonitor complete: scope={0} cleared={1} skipped={2} failed={3} abortedEarly={4}",
             scope,
             cleared,
             skipped,
-            failed);
+            failed,
+            abortedEarly);
 
-        command.ResultMessage = string.Format(
-            "Cleared UniqueSingles protection for {0} release(s) ({1} skipped, {2} failed).",
-            cleared,
-            skipped,
-            failed);
+        command.ResultMessage = abortedEarly
+            ? string.Format(
+                "Aborted clear-remonitor early after repeated History lookup failures: cleared {0} release(s) ({1} skipped, {2} failed).",
+                cleared,
+                skipped,
+                failed)
+            : string.Format(
+                "Cleared UniqueSingles protection for {0} release(s) ({1} skipped, {2} failed).",
+                cleared,
+                skipped,
+                failed);
     }
 
-    private void ProcessAlbum(Album album, string scope, ref int cleared, ref int skipped, ref int failed)
+    /// <summary>Returns true when provenance was Unknown (or lookup threw), so clearAll can circuit-break.</summary>
+    private bool ProcessAlbum(Album album, string scope, ref int cleared, ref int skipped, ref int failed)
     {
         UnmonitorProvenance provenance;
         try
@@ -149,7 +181,7 @@ public class UniqueSinglesClearRemonitorCommandService : IExecute<UniqueSinglesC
                 "UniqueSingles clear-remonitor failed: provenance lookup threw; leaving release untouched. albumId={0} album='{1}' reason=provenance-lookup-failed",
                 album.Id,
                 album.Title);
-            return;
+            return true;
         }
 
         if (provenance == UnmonitorProvenance.Unknown)
@@ -159,7 +191,7 @@ public class UniqueSinglesClearRemonitorCommandService : IExecute<UniqueSinglesC
                 "UniqueSingles clear-remonitor failed: provenance is Unknown (History lookup failed); refusing to overwrite protection state. albumId={0} album='{1}' reason=provenance-unknown",
                 album.Id,
                 album.Title);
-            return;
+            return true;
         }
 
         if (!IsProtectedForClear(provenance, album.Monitored))
@@ -171,7 +203,7 @@ public class UniqueSinglesClearRemonitorCommandService : IExecute<UniqueSinglesC
                 album.Title,
                 provenance,
                 album.Monitored);
-            return;
+            return false;
         }
 
         var artist = ResolveArtist(album);
@@ -203,7 +235,7 @@ public class UniqueSinglesClearRemonitorCommandService : IExecute<UniqueSinglesC
                 album.Id,
                 album.Title,
                 provenance);
-            return;
+            return false;
         }
 
         cleared++;
@@ -216,6 +248,12 @@ public class UniqueSinglesClearRemonitorCommandService : IExecute<UniqueSinglesC
             provenance,
             album.Monitored,
             scope);
+        return false;
+    }
+
+    private static bool IsSingle(Album album)
+    {
+        return string.Equals(album.AlbumType, "Single", StringComparison.OrdinalIgnoreCase);
     }
 
     private static bool IsProtectedForClear(UnmonitorProvenance provenance, bool monitored)
