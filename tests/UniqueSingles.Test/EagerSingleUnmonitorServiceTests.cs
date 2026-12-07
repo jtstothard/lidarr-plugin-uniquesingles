@@ -846,6 +846,76 @@ public class EagerSingleUnmonitorServiceTests
         Assert.Empty(albumService.SetMonitoredCalls);
     }
 
+    [Fact]
+    public void TryUnmonitorIfRedundant_RoutineSkipsAndKeepsLogAtDebug_ActionableDecisionsLogAtInfo()
+    {
+        var artist = Artist();
+        var album = DownloadedAlbum();
+        var liveSingle = Single(200, "Live Single", monitored: true);
+        liveSingle.SecondaryTypes = new List<SecondaryAlbumType> { SecondaryAlbumType.Live };
+        var downloadedSingle = Single(201, "Downloaded Single", monitored: true);
+        var exclusiveSingle = Single(202, "Exclusive Single", monitored: true);
+        var tier3Single = Single(203, "Tier3 Single", monitored: true);
+        var inFlightSingle = Single(204, "In-Flight Single", monitored: true);
+        var remonitoredSingle = Single(205, "User Remonitored Single", monitored: true);
+        var redundantSingle = Single(206, "Redundant Single", monitored: true);
+
+        var albumService = new RecordingAlbumService(
+            album, liveSingle, downloadedSingle, exclusiveSingle, tier3Single, inFlightSingle, remonitoredSingle, redundantSingle);
+        var trackService = new RecordingTrackService()
+            .WithTracks(album.Id,
+                Track("Hit", 180000, "shared-mbid", fileId: 11),
+                Track("Long", 240000, "long-mbid", fileId: 12))
+            .WithTracks(liveSingle.Id, Track("Hit", 180000, "shared-mbid", fileId: 0))
+            .WithTracks(downloadedSingle.Id, Track("Hit", 180000, "shared-mbid", fileId: 21))
+            .WithTracks(exclusiveSingle.Id, Track("Exclusive B-Side", 190000, "exclusive-mbid", fileId: 0))
+            .WithTracks(tier3Single.Id, Track("Long", 180000, "other-mbid", fileId: 0))
+            .WithTracks(inFlightSingle.Id, Track("Hit", 180000, "shared-mbid", fileId: 0))
+            .WithTracks(remonitoredSingle.Id, Track("Hit", 180000, "shared-mbid", fileId: 0))
+            .WithTracks(redundantSingle.Id, Track("Hit", 180000, "shared-mbid", fileId: 0));
+
+        var historyRecorder = new RecordingHistoryRecorder();
+        historyRecorder.Provenance[remonitoredSingle.Id] = UnmonitorProvenance.UserRemonitored;
+
+        var probe = new SingleCleanupServiceTests.StubInFlightProbe();
+        probe.InFlightAlbumIds.Add(inFlightSingle.Id);
+
+        using var logger = new TestLogger();
+        var service = CreateService(
+            albumService,
+            trackService,
+            historyRecorder,
+            artist,
+            new List<NotificationDefinition>(),
+            new List<MetadataDefinition>(),
+            inFlightProbe: probe,
+            logger: logger);
+        var options = new UniqueSinglesSettings().ToCleanupOptions();
+
+        Assert.False(service.TryUnmonitorIfRedundant(artist, liveSingle, "metadata-refresh", options));
+        Assert.False(service.TryUnmonitorIfRedundant(artist, downloadedSingle, "album-updated", options));
+        Assert.False(service.TryUnmonitorIfRedundant(artist, exclusiveSingle, "metadata-refresh", options));
+        Assert.False(service.TryUnmonitorIfRedundant(artist, tier3Single, "metadata-refresh", options));
+        Assert.False(service.TryUnmonitorIfRedundant(artist, inFlightSingle, "metadata-refresh", options));
+        Assert.False(service.TryUnmonitorIfRedundant(artist, remonitoredSingle, "metadata-refresh", options));
+        Assert.True(service.TryUnmonitorIfRedundant(artist, redundantSingle, "metadata-refresh", options));
+
+        // Routine skips and keeps stay at Debug only.
+        Assert.Contains(logger.DebugMessages, m => m.Contains("reason=candidate-excluded-secondary-type", StringComparison.Ordinal) && m.Contains("singleId=200", StringComparison.Ordinal));
+        Assert.Contains(logger.DebugMessages, m => m.Contains("reason=has-downloaded-content", StringComparison.Ordinal) && m.Contains("singleId=201", StringComparison.Ordinal));
+        Assert.Contains(logger.DebugMessages, m => m.Contains("outcome=keep-exclusive", StringComparison.Ordinal) && m.Contains("singleId=202", StringComparison.Ordinal));
+        Assert.Contains(logger.DebugMessages, m => m.Contains("outcome=keep", StringComparison.Ordinal) && m.Contains("singleId=203", StringComparison.Ordinal));
+        Assert.DoesNotContain(logger.InfoMessages, m => m.Contains("singleId=200", StringComparison.Ordinal));
+        Assert.DoesNotContain(logger.InfoMessages, m => m.Contains("singleId=201", StringComparison.Ordinal));
+        Assert.DoesNotContain(logger.InfoMessages, m => m.Contains("singleId=202", StringComparison.Ordinal));
+        Assert.DoesNotContain(logger.InfoMessages, m => m.Contains("singleId=203", StringComparison.Ordinal));
+
+        // Actionable unmonitor and #71 protection decisions stay at Info.
+        Assert.Contains(logger.InfoMessages, m => m.Contains("reason=download-in-flight", StringComparison.Ordinal) && m.Contains("singleId=204", StringComparison.Ordinal));
+        Assert.Contains(logger.InfoMessages, m => m.Contains("reason=user-remonitored", StringComparison.Ordinal) && m.Contains("singleId=205", StringComparison.Ordinal));
+        Assert.Contains(logger.InfoMessages, m => m.Contains("UniqueSingles eager unmonitor success:", StringComparison.Ordinal) && m.Contains("singleId=206", StringComparison.Ordinal));
+    }
+
     // ── Stale in-memory Album instances (#76) ────────────────────────────────
 
     [Fact]
@@ -1450,6 +1520,24 @@ public class EagerSingleUnmonitorServiceTests
         }
 
         public Logger Logger { get; }
+
+        public List<string> InfoMessages
+        {
+            get
+            {
+                _factory.Flush();
+                return _target.Logs.Where(log => log.StartsWith("Info|", StringComparison.Ordinal)).ToList();
+            }
+        }
+
+        public List<string> DebugMessages
+        {
+            get
+            {
+                _factory.Flush();
+                return _target.Logs.Where(log => log.StartsWith("Debug|", StringComparison.Ordinal)).ToList();
+            }
+        }
 
         public bool HasMessageContaining(string substring)
         {

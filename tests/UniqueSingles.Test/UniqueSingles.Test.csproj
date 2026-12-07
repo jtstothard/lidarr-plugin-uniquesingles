@@ -33,6 +33,7 @@
 
   <ItemGroup>
     <Compile Include="SingleCleanupServiceTests.cs" />
+    <Compile Include="RoutineScanLogLevelTests.cs" />
     <Compile Include="SingleFolderCleanupTests.cs" />
     <Compile Include="EagerSingleUnmonitorServiceTests.cs" />
     <Compile Include="UnmonitorLeakWindowTests.cs" />
