@@ -250,7 +250,7 @@ public class SingleCleanupService : ISingleCleanupService
         var comparisonTracks = GetComparisonTracksByAlbum(albums, options);
         var candidateSingles = OrderCandidatesForReviewPriority(albums.Where(IsSingle).ToList(), comparisonTracks, options);
 
-        _logger.Info(
+        _logger.Debug(
             "UniqueSingles scan start: artistId={0} artist='{1}' albumTrackCount={2} candidateSingles={3} comparisonReleaseTypes='{4}' durationToleranceMs={5} tier3Action='{6}'",
             artist.Id,
             artist.Name,
@@ -318,7 +318,7 @@ public class SingleCleanupService : ISingleCleanupService
         {
             if (_historyRecorder.GetProvenance(single.Id) != UnmonitorProvenance.PluginUnmonitored)
             {
-                _logger.Info(
+                _logger.Debug(
                     "UniqueSingles cleanup skip: single already unmonitored. artistId={0} artist='{1}' singleId={2} single='{3}' reason=already-unmonitored",
                     artist.Id,
                     artist.Name,
@@ -352,7 +352,7 @@ public class SingleCleanupService : ISingleCleanupService
         {
             if (downloadedSingleTracks.Count == 0)
             {
-                _logger.Info(
+                _logger.Debug(
                     "UniqueSingles cleanup skip: single already unmonitored. artistId={0} artist='{1}' singleId={2} single='{3}' reason=already-unmonitored",
                     artist.Id,
                     artist.Name,
@@ -459,7 +459,7 @@ public class SingleCleanupService : ISingleCleanupService
             var skipReason = options.EagerUnmonitorRedundantSingles
                 ? "no-downloaded-single-tracks-not-tier1-or-tier2"
                 : "no-downloaded-single-tracks-not-tier1";
-            _logger.Info(
+            _logger.Debug(
                 "UniqueSingles cleanup skip: single has no downloaded track files and is not fully {4} redundant. artistId={0} artist='{1}' singleId={2} single='{3}' reason={5}",
                 artist.Id,
                 artist.Name,
@@ -482,8 +482,10 @@ public class SingleCleanupService : ISingleCleanupService
             // Review-needed candidates draw on the budget's reserved review lane and are ordered
             // first, so comparison attempts are not consumed by earlier non-review candidates.
             var reviewPriority = NeedsReview(check, options.Tier3Action);
+            var metadataActionable = reviewPriority
+                || (options.Tier3Action == Tier3Action.AutoClean && check.TrackResults.All(r => r.Tier != MatchTier.NoMatch));
             var report = new ExactAudioReleaseReporter(_mediaFileService, _logger, new FfmpegExactAudioVerifier(options.ExactAudioDecoderPath))
-                .Analyze(single, singleTracks, comparisonTracks, options, reviewPriority);
+                .Analyze(single, singleTracks, comparisonTracks, options, reviewPriority, metadataActionable);
             if (report.Complete)
             {
                 if (options.ExactAudioCleanup)
@@ -803,7 +805,7 @@ public class SingleCleanupService : ISingleCleanupService
 
         if (!single.Monitored)
         {
-            _logger.Info(
+            _logger.Debug(
                 "UniqueSingles cleanup skip: single already unmonitored. artistId={0} artist='{1}' singleId={2} single='{3}' comparisonAlbumId={4} comparisonAlbum='{5}' reason=already-unmonitored",
                 artist.Id,
                 artist.Name,
@@ -861,7 +863,7 @@ public class SingleCleanupService : ISingleCleanupService
                 return;
             }
 
-            _logger.Info(
+            _logger.Debug(
                 "UniqueSingles cleanup skip: single has no downloaded track files and is not fully Tier-1 redundant. artistId={0} artist='{1}' singleId={2} single='{3}' comparisonAlbumId={4} comparisonAlbum='{5}' reason=no-downloaded-single-tracks-not-tier1",
                 artist.Id,
                 artist.Name,
@@ -1055,7 +1057,10 @@ public class SingleCleanupService : ISingleCleanupService
             reason = "Title-only evidence is unresolved; configured Tier 3 Skip keeps this release without a review flag.";
         }
 
-        _logger.Info(
+        var isActionable = decision == "cleanup-approved" || decision == "review-needed";
+
+        LogDecision(
+            isActionable,
             "UniqueSingles {0}: artistId={1} artist='{2}' singleId={3} single='{4}' reason='{5}' outcome={6}",
             decision, artist.Id, artist.Name, single.Id, single.Title, reason,
             decision == "review-needed" ? "unresolved-review" : decision);
@@ -1066,7 +1071,8 @@ public class SingleCleanupService : ISingleCleanupService
             var matchedAlbumId = result.MatchedTrack == null ? (int?)null
                 : comparisonTracks?.Where(entry => entry.Value.Contains(result.MatchedTrack))
                     .Select(entry => (int?)entry.Key).FirstOrDefault() ?? result.MatchedTrack.AlbumId;
-            _logger.Info(
+            LogDecision(
+                isActionable,
                 "UniqueSingles {0}: artistId={1} artist='{2}' singleId={3} single='{4}' comparisonAlbumId={5} comparisonAlbum='{6}' track='{7}' matchedTrack='{8}' matchTier={9} confidence={10} reason='{11}' summary='{12}' trackId={13} matchedAlbumId={14} matchedTrackId={15}",
                 "track-evidence",
                 artist.Id,
@@ -1088,7 +1094,7 @@ public class SingleCleanupService : ISingleCleanupService
 
         if (check.TrackResults.Count == 0)
         {
-            _logger.Info(
+            _logger.Debug(
                 "UniqueSingles cleanup-skipped: artistId={0} artist='{1}' singleId={2} single='{3}' comparisonAlbumId={4} comparisonAlbum='{5}' reason='{6}'",
                 artist.Id,
                 artist.Name,
@@ -1097,6 +1103,18 @@ public class SingleCleanupService : ISingleCleanupService
                 comparisonAlbumContext?.Id,
                 comparisonAlbumContext?.Title,
                 check.SummaryReason);
+        }
+    }
+
+    private void LogDecision(bool actionable, string message, params object?[] args)
+    {
+        if (actionable)
+        {
+            _logger.Info(message, args);
+        }
+        else
+        {
+            _logger.Debug(message, args);
         }
     }
 
@@ -1727,7 +1745,7 @@ public class SingleCleanupService : ISingleCleanupService
             return false;
         }
 
-        _logger.Info(
+        _logger.Debug(
             "UniqueSingles cleanup skip: single carries a secondary type that marks a distinct version, or its secondary types are unknown; it is never unmonitored or deleted. artistId={0} artist='{1}' singleId={2} single='{3}' secondaryTypes='{4}' comparisonAlbumId={5} comparisonAlbum='{6}' reason={7}",
             artist.Id,
             artist.Name,

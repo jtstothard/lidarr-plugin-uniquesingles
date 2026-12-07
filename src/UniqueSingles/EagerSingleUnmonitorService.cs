@@ -247,7 +247,7 @@ public class EagerSingleUnmonitorService : IEagerSingleUnmonitorService,
             // Mirror of the source-side exclusion: a Live/Remix/DJ-mix/Demo single (or one whose
             // secondary types are unreadable) is a distinct version, never a duplicate, so it
             // is never unmonitored on any evidence tier.
-            _logger.Info(
+            _logger.Debug(
                 "UniqueSingles eager keep: single carries a secondary type that marks a distinct version, or its secondary types are unknown. artistId={0} artist='{1}' singleId={2} single='{3}' secondaryTypes='{4}' reason={5}",
                 artist.Id,
                 artist.Name,
@@ -292,7 +292,7 @@ public class EagerSingleUnmonitorService : IEagerSingleUnmonitorService,
             // Releases with downloaded content stay owned by the import-time and scheduled
             // cleanup paths, whose unmonitor is followed by file deletion under the full
             // cleanup rules (exact-audio, Tier-3 action). This path never deletes.
-            _logger.Info(
+            _logger.Debug(
                 "UniqueSingles eager skip: single has downloaded content; cleanup path owns it. artistId={0} artist='{1}' singleId={2} single='{3}' reason=has-downloaded-content",
                 artist.Id,
                 artist.Name,
@@ -310,7 +310,7 @@ public class EagerSingleUnmonitorService : IEagerSingleUnmonitorService,
             // track without a Tier-1/Tier-2 match (exclusive content, downloaded or not)
             // keeps the single monitored, and title-only evidence never unmonitors.
             var outcome = check.TrackResults.Any(r => r.Tier == MatchTier.NoMatch) ? "keep-exclusive" : "keep";
-            _logger.Info(
+            _logger.Debug(
                 "UniqueSingles eager keep: artistId={0} artist='{1}' singleId={2} single='{3}' outcome={4} reason='{5}'",
                 artist.Id,
                 artist.Name,

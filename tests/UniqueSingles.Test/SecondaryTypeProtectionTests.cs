@@ -139,7 +139,8 @@ public partial class SingleCleanupServiceTests
 
         service.ScanArtistWithOptions(Artist(), MetadataOptions());
 
-        Assert.Contains(logger.InfoMessages, m => m.Contains("reason=candidate-excluded-secondary-type"));
+        Assert.Contains(logger.DebugMessages, m => m.Contains("reason=candidate-excluded-secondary-type"));
+        Assert.DoesNotContain(logger.InfoMessages, m => m.Contains("reason=candidate-excluded-secondary-type"));
     }
 
     [Fact]

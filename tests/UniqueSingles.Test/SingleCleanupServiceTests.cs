@@ -141,7 +141,8 @@ public partial class SingleCleanupServiceTests
         Assert.Equal(0, result.Cleaned);
         Assert.Equal(1, result.Skipped);
         Assert.Equal(0, result.ReviewNeeded);
-        Assert.Contains(logger.InfoMessages, m => m.Contains("cleanup-skipped", StringComparison.OrdinalIgnoreCase));
+        Assert.Contains(logger.DebugMessages, m => m.Contains("cleanup-skipped", StringComparison.OrdinalIgnoreCase));
+        Assert.DoesNotContain(logger.InfoMessages, m => m.Contains("cleanup-skipped", StringComparison.OrdinalIgnoreCase));
         Assert.DoesNotContain(logger.InfoMessages, m => m.Contains("review-needed", StringComparison.OrdinalIgnoreCase));
         Assert.Empty(deleteMediaFiles.DeletedFiles);
     }
@@ -264,7 +265,8 @@ public partial class SingleCleanupServiceTests
         Assert.Equal(0, result.DeleteFailures);
         Assert.DoesNotContain(importedSingle.Id, trackService.AlbumLookupIds);
         Assert.Empty(deleteMediaFiles.DeletedFiles);
-        Assert.Contains(logger.InfoMessages, m => m.Contains("reason=already-unmonitored", StringComparison.OrdinalIgnoreCase));
+        Assert.Contains(logger.DebugMessages, m => m.Contains("reason=already-unmonitored", StringComparison.OrdinalIgnoreCase));
+        Assert.DoesNotContain(logger.InfoMessages, m => m.Contains("reason=already-unmonitored", StringComparison.OrdinalIgnoreCase));
     }
 
     [Fact]
@@ -318,7 +320,8 @@ public partial class SingleCleanupServiceTests
         Assert.Empty(mediaFileService.AlbumLookupIds);
         Assert.Empty(deleteMediaFiles.DeletedFiles);
         // Eager is on by default, so the Tier-1/Tier-2 check ran and failed; the reason says so.
-        Assert.Contains(logger.InfoMessages, m => m.Contains("reason=no-downloaded-single-tracks-not-tier1-or-tier2", StringComparison.OrdinalIgnoreCase));
+        Assert.Contains(logger.DebugMessages, m => m.Contains("reason=no-downloaded-single-tracks-not-tier1-or-tier2", StringComparison.OrdinalIgnoreCase));
+        Assert.DoesNotContain(logger.InfoMessages, m => m.Contains("reason=no-downloaded-single-tracks-not-tier1-or-tier2", StringComparison.OrdinalIgnoreCase));
     }
 
     [Fact]
@@ -340,8 +343,9 @@ public partial class SingleCleanupServiceTests
         Assert.Equal(1, result.Skipped);
         Assert.Empty(albumService.SetMonitoredCalls);
         // Only the Tier-1 check runs with eager off, so the Tier-1-only wording stays accurate.
-        Assert.Contains(logger.InfoMessages, m => m.Contains("reason=no-downloaded-single-tracks-not-tier1|", StringComparison.OrdinalIgnoreCase));
-        Assert.DoesNotContain(logger.InfoMessages, m => m.Contains("not-tier1-or-tier2", StringComparison.OrdinalIgnoreCase));
+        Assert.Contains(logger.DebugMessages, m => m.Contains("reason=no-downloaded-single-tracks-not-tier1|", StringComparison.OrdinalIgnoreCase));
+        Assert.DoesNotContain(logger.DebugMessages, m => m.Contains("not-tier1-or-tier2", StringComparison.OrdinalIgnoreCase));
+        Assert.DoesNotContain(logger.InfoMessages, m => m.Contains("reason=no-downloaded-single-tracks-not-tier1", StringComparison.OrdinalIgnoreCase));
     }
 
     [Fact]
@@ -897,10 +901,13 @@ public partial class SingleCleanupServiceTests
         Assert.True(System.IO.File.Exists(candidatePath));
         Assert.Empty(albumService.SetMonitoredCalls);
         Assert.Empty(deletes.DeletedFiles);
-        Assert.Contains(logger.InfoMessages, m => m.Contains("keep-exclusive") && m.Contains("singleId=200"));
+        Assert.Contains(logger.DebugMessages, m => m.Contains("keep-exclusive") && m.Contains("singleId=200"));
+        Assert.DoesNotContain(logger.InfoMessages, m => m.Contains("keep-exclusive"));
         Assert.DoesNotContain(logger.InfoMessages, m => m.Contains("review-needed"));
-        Assert.Contains(logger.InfoMessages, m => m.Contains(duplicateAside ? "Tier2_TitleDuration" : "Tier3_TitleOnly") && m.Contains("A-side"));
-        Assert.Contains(logger.InfoMessages, m => m.Contains("Exclusive B-side") && m.Contains("NoMatch"));
+        Assert.DoesNotContain(logger.DebugMessages, m => m.Contains("review-needed"));
+        Assert.Contains(logger.DebugMessages, m => m.Contains(duplicateAside ? "Tier2_TitleDuration" : "Tier3_TitleOnly") && m.Contains("A-side"));
+        Assert.Contains(logger.DebugMessages, m => m.Contains("Exclusive B-side") && m.Contains("NoMatch"));
+        Assert.DoesNotContain(logger.InfoMessages, m => m.Contains("track-evidence"));
     }
 
     [Theory]
@@ -1469,9 +1476,13 @@ public partial class SingleCleanupServiceTests
 
         public Logger Logger { get; }
 
+        public List<string> DebugMessages => Entries.Where(entry => entry.StartsWith("Debug|", StringComparison.Ordinal)).ToList();
+
         public List<string> InfoMessages => Entries.Where(entry => entry.StartsWith("Info|", StringComparison.Ordinal)).ToList();
 
         public List<string> WarnMessages => Entries.Where(entry => entry.StartsWith("Warn|", StringComparison.Ordinal)).ToList();
+
+        public List<string> AllMessages => Entries.ToList();
 
         private IList<string> Entries
         {
@@ -2084,7 +2095,8 @@ public partial class SingleCleanupServiceTests
         // CleanupResult.KeepExclusive).
         Assert.Equal(result.Cleaned, logger.InfoMessages.Count(m => m.Contains("outcome=cleanup-approved")));
         Assert.Equal(result.ReviewNeeded, logger.InfoMessages.Count(m => m.Contains("outcome=unresolved-review")));
-        Assert.Equal(result.KeepExclusive, logger.InfoMessages.Count(m => m.Contains("outcome=keep-exclusive")));
+        Assert.Equal(result.KeepExclusive, logger.DebugMessages.Count(m => m.Contains("outcome=keep-exclusive")));
+        Assert.DoesNotContain(logger.InfoMessages, m => m.Contains("outcome=keep-exclusive"));
     }
 
     // ============================================================
@@ -2127,7 +2139,8 @@ public partial class SingleCleanupServiceTests
         Assert.Empty(albumService.SetMonitoredCalls);
         Assert.True(single.Monitored);
         Assert.Empty(deleteMediaFiles.DeletedFiles);
-        Assert.Contains(logger.InfoMessages, m => m.Contains("outcome=keep-exclusive") && m.Contains("singleId=200"));
+        Assert.Contains(logger.DebugMessages, m => m.Contains("outcome=keep-exclusive") && m.Contains("singleId=200"));
+        Assert.DoesNotContain(logger.InfoMessages, m => m.Contains("outcome=keep-exclusive"));
     }
 
     [Theory]

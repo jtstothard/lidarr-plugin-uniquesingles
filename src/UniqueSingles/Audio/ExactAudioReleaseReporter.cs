@@ -21,10 +21,11 @@ public sealed class ExactAudioReleaseReporter
         _verifier = verifier;
     }
 
-    public ExactAudioReleaseReport Analyze(Album single, List<Track> requiredTracks, Dictionary<int, List<Track>> sources, SingleCleanupOptions options, bool reviewPriority = false)
+    public ExactAudioReleaseReport Analyze(Album single, List<Track> requiredTracks, Dictionary<int, List<Track>> sources, SingleCleanupOptions options, bool reviewPriority = false, bool metadataActionable = false)
     {
         var complete = requiredTracks.Count > 0;
         var attempts = new List<AudioTrackEvidence>();
+        var trackLogs = new List<Action<bool>>();
         foreach (var candidate in requiredTracks)
         {
             var verified = false;
@@ -66,10 +67,16 @@ public sealed class ExactAudioReleaseReporter
                 }
 
                 attempts.Add(new AudioTrackEvidence(single.Id, candidate.Id, item.ReleaseId, source.Id, candidatePath, sourcePath, evidence));
-                _logger.Info("UniqueSingles exact-audio: candidateReleaseId={0} candidateTrackId={1} candidateRecordingId='{2}' sourceReleaseId={3} sourceTrackId={4} sourceRecordingId='{5}' candidateCatalogDurationMs={6} sourceCatalogDurationMs={7} candidateActualDurationMs={8} sourceActualDurationMs={9} method={10} status={11} reason={12} candidateFileDigest={13} sourceFileDigest={14} candidatePcmDigest={15} sourcePcmDigest={16}",
-                    single.Id, candidate.Id, candidate.ForeignRecordingId, item.ReleaseId, source.Id, item.Track.ForeignRecordingId,
-                    candidate.Duration, source.Duration, evidence.Candidate?.DurationMs, evidence.Source?.DurationMs,
-                    AudioEvidence.Policy, evidence.Status, evidence.Reason, evidence.Candidate?.FileDigest, evidence.Source?.FileDigest, evidence.Candidate?.PcmDigest, evidence.Source?.PcmDigest);
+                var loggedCandidate = candidate;
+                var loggedSourceReleaseId = item.ReleaseId;
+                var loggedSource = source;
+                var loggedEvidence = evidence;
+                trackLogs.Add(actionable => LogExactAudio(
+                    actionable,
+                    "UniqueSingles exact-audio: candidateReleaseId={0} candidateTrackId={1} candidateRecordingId='{2}' sourceReleaseId={3} sourceTrackId={4} sourceRecordingId='{5}' candidateCatalogDurationMs={6} sourceCatalogDurationMs={7} candidateActualDurationMs={8} sourceActualDurationMs={9} method={10} status={11} reason={12} candidateFileDigest={13} sourceFileDigest={14} candidatePcmDigest={15} sourcePcmDigest={16}",
+                    single.Id, loggedCandidate.Id, loggedCandidate.ForeignRecordingId, loggedSourceReleaseId, loggedSource.Id, loggedSource.ForeignRecordingId,
+                    loggedCandidate.Duration, loggedSource.Duration, loggedEvidence.Candidate?.DurationMs, loggedEvidence.Source?.DurationMs,
+                    AudioEvidence.Policy, loggedEvidence.Status, loggedEvidence.Reason, loggedEvidence.Candidate?.FileDigest, loggedEvidence.Source?.FileDigest, loggedEvidence.Candidate?.PcmDigest, loggedEvidence.Source?.PcmDigest));
                 if (evidence.Status == AudioEvidenceStatus.VerifiedExact)
                 {
                     verified = true;
@@ -81,16 +88,40 @@ public sealed class ExactAudioReleaseReporter
             {
                 attempts.Add(new AudioTrackEvidence(single.Id, candidate.Id, null, null, null, null,
                     new AudioEvidence(AudioEvidenceStatus.Unavailable, candidate.HasFile ? "no-eligible-title-or-recording-source" : "required-candidate-file-missing")));
-                _logger.Info("UniqueSingles exact-audio: candidateReleaseId={0} candidateTrackId={1} status=Unavailable reason=no-eligible-title-or-recording-source", single.Id, candidate.Id);
+                var loggedCandidateId = candidate.Id;
+                trackLogs.Add(actionable => LogExactAudio(
+                    actionable,
+                    "UniqueSingles exact-audio: candidateReleaseId={0} candidateTrackId={1} status=Unavailable reason=no-eligible-title-or-recording-source",
+                    single.Id, loggedCandidateId));
             }
             if (!verified) complete = false;
         }
 
         var report = new ExactAudioReleaseReport(single.Id, complete, attempts.AsReadOnly());
+        var actionableRelease = report.Complete || reviewPriority || metadataActionable;
+        foreach (var emit in trackLogs)
+        {
+            emit(actionableRelease);
+        }
+
         // cleanupAuthority reports the authority this run carries from settings, not a grant:
         // only the later exact-audio cleanup revalidation lines record actual destructive approval.
-        _logger.Info("UniqueSingles exact-audio release: candidateReleaseId={0} decision={1} requiredTracks={2} cleanupAuthority={3} reviewPriority={4}",
+        LogExactAudio(
+            actionableRelease,
+            "UniqueSingles exact-audio release: candidateReleaseId={0} decision={1} requiredTracks={2} cleanupAuthority={3} reviewPriority={4}",
             single.Id, report.Decision, requiredTracks.Count, options.ExactAudioCleanup ? "exact-audio-cleanup" : "none", reviewPriority);
         return report;
+    }
+
+    private void LogExactAudio(bool actionable, string message, params object?[] args)
+    {
+        if (actionable)
+        {
+            _logger.Info(message, args);
+        }
+        else
+        {
+            _logger.Debug(message, args);
+        }
     }
 }

@@ -92,6 +92,32 @@ public class UniqueSinglesScanTaskTests
     }
 
     [Fact]
+    public void Execute_LogsTopLevelStartAndSummaryAtInfo_AndPerArtistCompletionAtDebug()
+    {
+        var artists = new List<Artist>
+        {
+            MonitoredArtist(1, "Artist A"),
+            UnmonitoredArtist(2, "Artist B")
+        };
+        var artistService = new StubArtistService(artists);
+        var cleanupService = new StubCleanupService();
+        cleanupService.Results[1] = new CleanupResult(3, 0, 1, 0, 0, 0, keepExclusive: 2);
+        using var logger = new TestLogger();
+
+        var task = CreateTask(cleanupService, artistService, logger.Logger);
+        var command = new UniqueSinglesScanCommand();
+
+        task.Execute(command);
+
+        Assert.Contains(logger.InfoMessages, m => m.Contains("UniqueSingles scheduled scan starting", StringComparison.Ordinal));
+        Assert.Contains(logger.InfoMessages, m => m.Contains("UniqueSingles scan: 2 total artists, 1 monitored, 1 skipped (unmonitored)", StringComparison.Ordinal));
+        Assert.Contains(logger.InfoMessages, m => m.Contains("UniqueSingles scan complete:", StringComparison.Ordinal) && m.Contains("keepExclusive=2", StringComparison.Ordinal));
+        Assert.Contains(logger.InfoMessages, m => m.Contains("UniqueSingles scan exact-audio summary:", StringComparison.Ordinal));
+        Assert.DoesNotContain(logger.InfoMessages, m => m.Contains("UniqueSingles scan: artist complete.", StringComparison.Ordinal));
+        Assert.Contains(logger.DebugMessages, m => m.Contains("UniqueSingles scan: artist complete.", StringComparison.Ordinal));
+    }
+
+    [Fact]
     public void Execute_NoMonitoredArtists_SetsEmptyResult()
     {
         var artists = new List<Artist>
@@ -642,6 +668,24 @@ public class UniqueSinglesScanTaskTests
         }
 
         public Logger Logger { get; }
+
+        public List<string> InfoMessages
+        {
+            get
+            {
+                _factory.Flush();
+                return _target.Logs.Where(log => log.StartsWith("Info|", StringComparison.Ordinal)).ToList();
+            }
+        }
+
+        public List<string> DebugMessages
+        {
+            get
+            {
+                _factory.Flush();
+                return _target.Logs.Where(log => log.StartsWith("Debug|", StringComparison.Ordinal)).ToList();
+            }
+        }
 
         public bool HasMessageContaining(string substring)
         {

@@ -285,9 +285,10 @@ public partial class SingleCleanupServiceTests
 
         AudioRun(h, 0, new UniqueSinglesSettings { ExactAudioAnalysis = true }.ToCleanupOptions());
 
-        var releaseLine = Assert.Single(log.InfoMessages, m =>
+        var releaseLine = Assert.Single(log.DebugMessages, m =>
             m.Contains("exact-audio release:") && m.Contains("candidateReleaseId=200"));
         Assert.Contains("reviewPriority=False", releaseLine);
+        Assert.DoesNotContain(log.InfoMessages, m => m.Contains("exact-audio release:") && m.Contains("candidateReleaseId=200"));
     }
 
     [Theory]
@@ -334,9 +335,10 @@ public partial class SingleCleanupServiceTests
 
         Assert.Equal(1, result.ExactAudioReports);
         Assert.Equal(0, result.ReviewNeeded);
-        var audioLines = log.InfoMessages.Where(m => m.Contains("UniqueSingles exact-audio:") && m.Contains("status=")).ToList();
-        Assert.True(audioLines.Count > 0, string.Join("\n", log.InfoMessages));
+        var audioLines = log.AllMessages.Where(m => m.Contains("UniqueSingles exact-audio:") && m.Contains("status=")).ToList();
+        Assert.True(audioLines.Count > 0, string.Join("\n", log.AllMessages));
         Assert.Contains("candidateReleaseId=204", audioLines[0]);
+        Assert.Contains(log.InfoMessages, m => m.Contains("UniqueSingles exact-audio:") && m.Contains("candidateReleaseId=204"));
         if (route != 1)
         {
             Assert.Contains(log.InfoMessages, m => m.Contains("reason=review-priority-first"));
@@ -363,7 +365,8 @@ public partial class SingleCleanupServiceTests
         Assert.Equal(0, result.Skipped);
         Assert.Equal(0, result.ReviewNeeded);
         Assert.Equal(0, result.Cleaned);
-        Assert.Equal(1, log.InfoMessages.Count(m => m.Contains("outcome=keep-exclusive") && m.Contains("singleId=200")));
+        Assert.Equal(1, log.DebugMessages.Count(m => m.Contains("outcome=keep-exclusive") && m.Contains("singleId=200")));
+        Assert.DoesNotContain(log.InfoMessages, m => m.Contains("outcome=keep-exclusive") && m.Contains("singleId=200"));
         Assert.Empty(h.Albums.SetMonitoredCalls);
         Assert.Empty(h.Deletes.DeletedFiles);
     }
@@ -577,7 +580,8 @@ public partial class SingleCleanupServiceTests
             if (protection.StartsWith("exclusive"))
             {
                 Assert.Equal(0, result.ReviewNeeded);
-                Assert.Contains(log.InfoMessages, m => m.Contains("keep-exclusive"));
+                Assert.Contains(log.DebugMessages, m => m.Contains("keep-exclusive"));
+                Assert.DoesNotContain(log.InfoMessages, m => m.Contains("keep-exclusive"));
             }
             Assert.Empty(h.Albums.SetMonitoredCalls);
             Assert.Empty(h.Deletes.DeletedFiles);

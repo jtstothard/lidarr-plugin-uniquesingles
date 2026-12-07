@@ -113,7 +113,11 @@ With **Tier 3 action** set to **Flag only**, releases whose remaining uncertaint
 is title-only matching report `review-needed` (`outcome=unresolved-review`). Each
 release counts once, even with several title-only tracks. Logs include candidate
 release/track identity, matched source identity, and the reason for keeping or
-reviewing the release. Existing cleanup settings, matching tolerance, source
+reviewing the release. Actionable outcomes (`cleanup-approved`, `review-needed`,
+and complete exact-audio matches), state/filesystem mutations, protection
+decisions, and top-level scan/import summaries log at `Info`; routine
+`keep-exclusive`, `cleanup-skipped`, routine skip lines, and per-artist scan
+start lines log at `Debug`. Existing cleanup settings, matching tolerance, source
 eligibility, and no-file Tier-1 unmonitoring continue to apply.
 
 Enable **Exact FLAC cleanup** separately to permit cleanup after complete exact
