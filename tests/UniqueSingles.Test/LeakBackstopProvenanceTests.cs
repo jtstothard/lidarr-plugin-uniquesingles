@@ -499,6 +499,166 @@ public partial class SingleCleanupServiceTests
         Assert.True(recorder.FilesCameFromCleanableGrab(200, new[] { 21 }, out _));
     }
 
+    [Fact]
+    public void CleanupSingleSelfCheck_StaleMonitoredInstanceWhenDbUnmonitored_SyncsAndEntersLeakBackstop()
+    {
+        // Reproduces #76 on the import-time self-check path: DB has Monitored=false with
+        // PluginUnmonitored provenance, while AlbumDownloadMessage.Album still carries stale
+        // Monitored=true. Self-check must sync from DB and enter the leak backstop rather than
+        // falsely logging reason=user-remonitored.
+        var repository = ExactAudioFollowupsTests.HistoryRepositoryProxy.Create();
+        repository.Rows.Add(PluginRow(1, 200, UnmonitoredAt, "Unmonitor"));
+        repository.Rows.Add(GrabRow(2, 200, UnmonitoredAt.AddMinutes(10), "dl-1", "Search"));
+        repository.Rows.Add(ImportRow(3, 200, UnmonitoredAt.AddMinutes(20), fileId: 21, downloadId: "dl-1"));
+        var (_, deleteMediaFiles, logger, service) = BackstopScenario(repository);
+        var staleImportedSingle = Album(200, "Leaked Single", "Single", monitored: true);
+
+        var result = service.CleanupSingleSelfCheckWithOptions(Artist(), staleImportedSingle, AlbumOptions());
+
+        Assert.False(staleImportedSingle.Monitored);
+        Assert.Equal(1, result.Cleaned);
+        Assert.Single(deleteMediaFiles.DeletedFiles);
+        Assert.DoesNotContain(logger.InfoMessages, m => m.Contains("reason=user-remonitored", StringComparison.Ordinal));
+        Assert.Contains(logger.InfoMessages, m => m.Contains("reason=plugin-unmonitored-has-files", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void ScanArtist_MidScanDbUnmonitorBeforeRemonitorCheck_SyncsAndDoesNotLogFalseUserRemonitor()
+    {
+        // Snapshot album returned by GetAlbumsByArtist has Monitored=true, but by the time
+        // IsUserRemonitored checks provenance (PluginUnmonitored), the persisted album in DB
+        // is already Monitored=false. Must not log false user-remonitored or bypass the backstop.
+        var album = Album(100, "Album", "Album");
+        var snapshotSingle = Album(200, "Single", "Single", monitored: true);
+        var persistedUnmonitored = Album(200, "Single", "Single", monitored: false);
+        var trackService = new RecordingTrackService()
+            .WithTracks(album.Id, Track("Song", 180000, "shared-mbid", fileId: 11))
+            .WithTracks(snapshotSingle.Id, Track("Song", 180000, "shared-mbid", fileId: 21));
+        var mediaFileService = new RecordingMediaFileService()
+            .WithFiles(snapshotSingle.Id, File(21, snapshotSingle.Id, "/music/single.flac"));
+        var deleteMediaFiles = new RecordingDeleteMediaFiles();
+        var logger = new RecordingLogger();
+        var history = new RecordingHistoryRecorder();
+        history.Provenance[snapshotSingle.Id] = UnmonitorProvenance.PluginUnmonitored;
+        var racingAlbumService = new RacingAlbumService(album, snapshotSingle, persistedUnmonitored);
+        var racingService = new SingleCleanupService(
+            racingAlbumService,
+            trackService,
+            mediaFileService,
+            deleteMediaFiles,
+            history,
+            new StubInFlightProbe(),
+            new RecordingFolderCleanup(),
+            logger.Logger);
+
+        var result = racingService.ScanArtistWithOptions(Artist(), AlbumOptions());
+
+        Assert.False(snapshotSingle.Monitored);
+        Assert.Equal(0, result.Cleaned);
+        Assert.Equal(1, result.Skipped);
+        Assert.Empty(deleteMediaFiles.DeletedFiles);
+        Assert.Empty(racingAlbumService.SetMonitoredCalls);
+        Assert.DoesNotContain(logger.InfoMessages, m => m.Contains("reason=user-remonitored", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void HistoryRecorder_RecordProtectionCleared_SupersedesUserRemonitorAndPreservesAuditTrail()
+    {
+        var repository = ExactAudioFollowupsTests.HistoryRepositoryProxy.Create();
+        repository.Rows.Add(PluginRow(1, 200, UnmonitoredAt, "Unmonitor"));
+        repository.Rows.Add(PluginRow(2, 200, UnmonitoredAt.AddMinutes(5), "UserRemonitor"));
+        using var logger = new RecordingLogger();
+        var recorder = new UniqueSinglesHistoryRecorder(repository.AsRepository(), logger.Logger);
+
+        Assert.Equal(UnmonitorProvenance.UserRemonitored, recorder.GetProvenance(200));
+
+        var cleared = recorder.RecordProtectionCleared(Artist(), Album(200, "Single", "Single"), "cleared by test");
+
+        Assert.True(cleared);
+        Assert.Equal(UnmonitorProvenance.None, recorder.GetProvenance(200));
+        // Append-only: all three rows remain in Lidarr History.
+        Assert.Equal(3, repository.Rows.Count);
+        Assert.Equal(UniqueSinglesHistoryRecorder.UserRemonitorClearedAction, repository.Rows[2].Data[UniqueSinglesHistoryRecorder.ActionKey]);
+        Assert.Contains(logger.InfoMessages, m => m.Contains("UniqueSingles history: action=protection-cleared", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void HistoryRecorder_RecordProtectionCleared_SupersedesStandingPluginUnmonitored()
+    {
+        var repository = ExactAudioFollowupsTests.HistoryRepositoryProxy.Create();
+        repository.Rows.Add(PluginRow(1, 200, UnmonitoredAt, "Unmonitor"));
+        using var logger = new RecordingLogger();
+        var recorder = new UniqueSinglesHistoryRecorder(repository.AsRepository(), logger.Logger);
+
+        Assert.Equal(UnmonitorProvenance.PluginUnmonitored, recorder.GetProvenance(200));
+
+        Assert.True(recorder.RecordProtectionCleared(null, Album(200, "Single", "Single"), string.Empty));
+        Assert.Equal(UnmonitorProvenance.None, recorder.GetProvenance(200));
+        Assert.Equal(2, repository.Rows.Count);
+    }
+
+    [Fact]
+    public void HistoryRecorder_RecordProtectionCleared_HandlesInsertFailureAndLazyLoadThrowSafely()
+    {
+        var repository = ExactAudioFollowupsTests.HistoryRepositoryProxy.Create();
+        repository.ThrowOnInsert = true;
+        using var logger = new RecordingLogger();
+        var recorder = new UniqueSinglesHistoryRecorder(repository.AsRepository(), logger.Logger);
+
+        Assert.False(recorder.RecordProtectionCleared(Artist(), Album(200, "Single", "Single"), "reason"));
+
+        repository.ThrowOnInsert = false;
+        var throwingSingle = Album(200, "Single", "Single");
+        throwingSingle.Artist = new ThrowingLazyArtist();
+        Assert.False(recorder.RecordProtectionCleared(null, throwingSingle, "reason"));
+        Assert.Empty(repository.Rows);
+    }
+
+    private sealed class RacingAlbumService : IAlbumService
+    {
+        private readonly Album _comparisonAlbum;
+        private readonly Album _snapshotSingle;
+        private readonly Album _persistedSingle;
+
+        public RacingAlbumService(Album comparisonAlbum, Album snapshotSingle, Album persistedSingle)
+        {
+            _comparisonAlbum = comparisonAlbum;
+            _snapshotSingle = snapshotSingle;
+            _persistedSingle = persistedSingle;
+        }
+
+        public List<(int AlbumId, bool Monitored)> SetMonitoredCalls { get; } = new();
+
+        public Album GetAlbum(int albumId) => albumId == _persistedSingle.Id ? _persistedSingle : _comparisonAlbum;
+        public List<Album> GetAlbumsByArtist(int artistId) => new() { _comparisonAlbum, _snapshotSingle };
+        public List<Album> GetAllAlbums() => new() { _comparisonAlbum, _persistedSingle };
+        public List<Album> GetAlbums(IEnumerable<int> albumIds) => new() { _comparisonAlbum, _persistedSingle };
+        public void SetAlbumMonitored(int albumId, bool monitored) => SetMonitoredCalls.Add((albumId, monitored));
+        public void SetMonitored(IEnumerable<int> ids, bool monitored) { foreach (var id in ids) SetAlbumMonitored(id, monitored); }
+        public List<Album> GetArtistAlbumsWithFiles(Artist artist) => new() { _comparisonAlbum, _persistedSingle };
+        public List<Album> GetNextAlbumsByArtistMetadataId(IEnumerable<int> artistMetadataIds) => throw new NotSupportedException();
+        public List<Album> GetLastAlbumsByArtistMetadataId(IEnumerable<int> artistMetadataIds) => throw new NotSupportedException();
+        public List<Album> GetAlbumsByArtistMetadataId(int artistMetadataId) => throw new NotSupportedException();
+        public List<Album> GetAlbumsForRefresh(int artistMetadataId, List<string> foreignIds) => throw new NotSupportedException();
+        public Album AddAlbum(Album newAlbum, bool doRefresh) => throw new NotSupportedException();
+        public Album FindById(string foreignId) => throw new NotSupportedException();
+        public Album FindByTitle(int artistMetadataId, string title) => throw new NotSupportedException();
+        public Album FindByTitleInexact(int artistMetadataId, string title) => throw new NotSupportedException();
+        public List<Album> GetCandidates(int artistMetadataId, string title) => throw new NotSupportedException();
+        public void DeleteAlbum(int albumId, bool deleteFiles, bool addImportListExclusion = false) => throw new NotSupportedException();
+        public Album UpdateAlbum(Album album) => throw new NotSupportedException();
+        public void UpdateLastSearchTime(List<Album> albums) => throw new NotSupportedException();
+        public NzbDrone.Core.Datastore.PagingSpec<Album> AlbumsWithoutFiles(NzbDrone.Core.Datastore.PagingSpec<Album> pagingSpec) => throw new NotSupportedException();
+        public List<Album> AlbumsBetweenDates(DateTime start, DateTime end, bool includeUnmonitored) => throw new NotSupportedException();
+        public List<Album> ArtistAlbumsBetweenDates(Artist artist, DateTime start, DateTime end, bool includeUnmonitored) => throw new NotSupportedException();
+        public void InsertMany(List<Album> albums) => throw new NotSupportedException();
+        public void UpdateMany(List<Album> albums) => throw new NotSupportedException();
+        public void DeleteMany(List<Album> albums) => throw new NotSupportedException();
+        public void SetAddOptions(IEnumerable<Album> albums) => throw new NotSupportedException();
+        public Album FindAlbumByRelease(string albumReleaseId) => throw new NotSupportedException();
+        public Album FindAlbumByTrackId(int trackId) => throw new NotSupportedException();
+    }
+
     // ── helpers ───────────────────────────────────────────────────────────
 
     /// <summary>An Album.Artist whose lazy load fails, as a database-backed one can.</summary>

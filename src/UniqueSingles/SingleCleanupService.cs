@@ -153,6 +153,20 @@ public class SingleCleanupService : ISingleCleanupService
         }
 
         var albums = GetAlbumsForArtist(artist);
+        var persistedSingle = albums.FirstOrDefault(a => a.Id == importedSingle.Id);
+        if (persistedSingle != null && importedSingle.Monitored != persistedSingle.Monitored)
+        {
+            _logger.Debug(
+                "UniqueSingles self-check: synced stale in-memory monitored state from database. artistId={0} artist='{1}' singleId={2} single='{3}' inMemoryMonitored={4} persistedMonitored={5} reason=synced-monitored-from-db",
+                artist.Id,
+                artist.Name,
+                importedSingle.Id,
+                importedSingle.Title,
+                importedSingle.Monitored,
+                persistedSingle.Monitored);
+            importedSingle.Monitored = persistedSingle.Monitored;
+        }
+
         var comparisonAlbums = albums.Where(a => a.Id != importedSingle.Id).ToList();
         var comparisonTracks = GetComparisonTracksByAlbum(comparisonAlbums, options);
 
@@ -1156,6 +1170,43 @@ public class SingleCleanupService : ISingleCleanupService
     private bool IsUserRemonitored(Artist artist, Album single)
     {
         var provenance = _historyRecorder.GetProvenance(single.Id);
+        if (single.Monitored && provenance == UnmonitorProvenance.PluginUnmonitored)
+        {
+            // Re-read persisted monitored state before treating a standing PluginUnmonitored row
+            // as a user re-monitor (#76): a stale in-memory Album instance (or an eager unmonitor
+            // that persisted after GetAlbumsByArtist) must not log a false user-remonitored skip.
+            Album? persisted;
+            try
+            {
+                persisted = _albumService.GetAlbum(single.Id);
+            }
+            catch (Exception ex)
+            {
+                _logger.Warn(
+                    ex,
+                    "UniqueSingles cleanup skip: failed to reload album state while checking user re-monitor protection; keeping release protected. artistId={0} artist='{1}' singleId={2} single='{3}' provenance={4} reason=user-remonitored-recheck-failed",
+                    artist.Id,
+                    artist.Name,
+                    single.Id,
+                    single.Title,
+                    provenance);
+                return true;
+            }
+
+            if (persisted != null && !persisted.Monitored)
+            {
+                single.Monitored = false;
+                _logger.Debug(
+                    "UniqueSingles cleanup skip: single is already unmonitored in database; synced stale in-memory instance. artistId={0} artist='{1}' singleId={2} single='{3}' provenance={4} reason=already-unmonitored-in-db",
+                    artist.Id,
+                    artist.Name,
+                    single.Id,
+                    single.Title,
+                    provenance);
+                return true;
+            }
+        }
+
         if (!provenance.ProtectsRelease(single.Monitored))
         {
             return false;

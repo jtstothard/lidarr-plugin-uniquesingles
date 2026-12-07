@@ -1383,6 +1383,7 @@ public partial class SingleCleanupServiceTests
         public List<(int ArtistId, int AlbumId, string Reason)> Unmonitors { get; } = new();
         public List<int> Reverted { get; } = new();
         public List<int> UserRemonitors { get; } = new();
+        public List<(Artist? Artist, int AlbumId, string Reason)> ProtectionClears { get; } = new();
         public Dictionary<int, UnmonitorProvenance> Provenance { get; } = new();
 
         /// <summary>Albums whose current files all came from grabs the leak backstop may clean.</summary>
@@ -1401,6 +1402,23 @@ public partial class SingleCleanupServiceTests
         public bool RecordUserRemonitor(Artist? artist, Album single)
         {
             UserRemonitors.Add(single.Id);
+            return true;
+        }
+
+        public bool RecordProtectionCleared(Artist? artist, Album single, string reason)
+        {
+            if (ThrowOnRecord)
+            {
+                throw new InvalidOperationException("history insert failed");
+            }
+
+            if (FailRecord)
+            {
+                return false;
+            }
+
+            ProtectionClears.Add((artist, single.Id, reason ?? string.Empty));
+            Provenance[single.Id] = UnmonitorProvenance.None;
             return true;
         }
 
