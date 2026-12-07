@@ -80,6 +80,13 @@ public interface ICleanupHistoryRecorder
     /// </summary>
     bool RecordUserRemonitor(Artist? artist, Album single);
 
+    /// <summary>
+    /// Writes an append-only UserRemonitorCleared row that supersedes any prior UserRemonitor or
+    /// standing PluginUnmonitored row (returning provenance to <see cref="UnmonitorProvenance.None"/>)
+    /// while preserving the full audit trail in Lidarr History.
+    /// </summary>
+    bool RecordProtectionCleared(Artist? artist, Album single, string reason);
+
     UnmonitorProvenance GetProvenance(int albumId);
 
     /// <summary>
@@ -102,6 +109,7 @@ public sealed class UniqueSinglesHistoryRecorder : ICleanupHistoryRecorder
     internal const string UnmonitorAction = "Unmonitor";
     internal const string UnmonitorRevertedAction = "UnmonitorReverted";
     internal const string UserRemonitorAction = "UserRemonitor";
+    internal const string UserRemonitorClearedAction = "UserRemonitorCleared";
 
     // Lidarr's own keys on Grabbed and TrackFileImported rows (EntityHistoryService).
     internal const string ReleaseSourceKey = "ReleaseSource";
@@ -164,6 +172,19 @@ public sealed class UniqueSinglesHistoryRecorder : ICleanupHistoryRecorder
             UserRemonitorAction,
             "User re-monitored a release UniqueSingles had unmonitored; the plugin leaves it alone while this row stands.",
             "user-remonitor");
+    }
+
+    public bool RecordProtectionCleared(Artist? artist, Album single, string reason)
+    {
+        var effectiveReason = string.IsNullOrWhiteSpace(reason)
+            ? "Protection cleared; release returned to normal UniqueSingles evaluation."
+            : reason;
+        return Record(
+            artist,
+            single,
+            UserRemonitorClearedAction,
+            effectiveReason,
+            "protection-cleared");
     }
 
     public UnmonitorProvenance GetProvenance(int albumId)
@@ -298,6 +319,11 @@ public sealed class UniqueSinglesHistoryRecorder : ICleanupHistoryRecorder
         if (string.Equals(action, UserRemonitorAction, StringComparison.Ordinal))
         {
             return UnmonitorProvenance.UserRemonitored;
+        }
+
+        if (string.Equals(action, UserRemonitorClearedAction, StringComparison.Ordinal))
+        {
+            return UnmonitorProvenance.None;
         }
 
         // UnmonitorReverted (and any unrecognised action) leaves no plugin unmonitor standing.

@@ -28,6 +28,28 @@ public class AssemblySmokeTests
 
         Assert.NotEmpty(commandTypes);
         Assert.Contains(commandTypes, t => t.Name.Contains("ScanCommand", StringComparison.OrdinalIgnoreCase));
+        Assert.Contains(commandTypes, t => t == typeof(UniqueSinglesClearRemonitorCommand));
+    }
+
+    [Fact]
+    public void Assembly_ContainsClearRemonitorCommandExecutor_WithoutAddingScheduledTask()
+    {
+        var assembly = typeof(UniqueSinglesClearRemonitorCommand).Assembly;
+        var executeInterface = typeof(IExecute<UniqueSinglesClearRemonitorCommand>);
+
+        var executorTypes = assembly.GetTypes()
+            .Where(t => t.IsClass && !t.IsAbstract && executeInterface.IsAssignableFrom(t))
+            .ToList();
+
+        var executor = Assert.Single(executorTypes);
+        Assert.Equal(typeof(UniqueSinglesClearRemonitorCommandService), executor);
+        Assert.False(typeof(NzbDrone.Core.Plugins.Scheduling.IProvideScheduledTask).IsAssignableFrom(executor));
+
+        // UniqueSinglesScanTask must remain the sole scheduled task provider in the plugin assembly.
+        var scheduledProviders = assembly.GetTypes()
+            .Where(t => t.IsClass && !t.IsAbstract && typeof(NzbDrone.Core.Plugins.Scheduling.IProvideScheduledTask).IsAssignableFrom(t))
+            .ToList();
+        Assert.Equal(new[] { typeof(UniqueSinglesScanTask) }, scheduledProviders);
     }
 
     [Fact]

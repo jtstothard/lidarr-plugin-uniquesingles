@@ -175,6 +175,21 @@ public class EagerSingleUnmonitorService : IEagerSingleUnmonitorService,
                 var provenance = _historyRecorder.GetProvenance(album.Id);
                 if (provenance == UnmonitorProvenance.PluginUnmonitored)
                 {
+                    if (!TryReloadPersistedAlbum(null, album, "album-edited", out var persisted))
+                    {
+                        return;
+                    }
+
+                    if (persisted != null && !persisted.Monitored)
+                    {
+                        album.Monitored = false;
+                        _logger.Debug(
+                            "UniqueSingles eager skip: album-edited event carried stale monitored=true while album is unmonitored in database; synced in-memory instance without recording UserRemonitor. albumId={0} single='{1}' reason=already-unmonitored-in-db",
+                            album.Id,
+                            album.Title);
+                        return;
+                    }
+
                     // The row is keyed by album, so it is written even when the artist cannot be
                     // resolved. A monitored single whose latest plugin row is still an Unmonitor
                     // is protected anyway (ProtectsRelease); the row keeps it protected after a
@@ -239,6 +254,28 @@ public class EagerSingleUnmonitorService : IEagerSingleUnmonitorService,
 
         if (!IsSingle(single) || !single.Monitored)
         {
+            return false;
+        }
+
+        // Reload persisted state before track matching or provenance checks (#76):
+        // RefreshArtistService fires AlbumInfoRefreshedEvent with its stale in-memory Added
+        // Album instances whose Monitored flag can still be true after RefreshAlbumService's
+        // AlbumUpdatedEvent already persisted Monitored=false in Lidarr's database.
+        if (!TryReloadPersistedAlbum(artist, single, trigger, out var persisted))
+        {
+            return false;
+        }
+
+        if (persisted != null && !persisted.Monitored)
+        {
+            single.Monitored = false;
+            _logger.Debug(
+                "UniqueSingles eager skip: single is already unmonitored in database; synced stale in-memory instance. artistId={0} artist='{1}' singleId={2} single='{3}' trigger={4} reason=already-unmonitored-in-db",
+                artist.Id,
+                artist.Name,
+                single.Id,
+                single.Title,
+                trigger);
             return false;
         }
 
@@ -321,10 +358,11 @@ public class EagerSingleUnmonitorService : IEagerSingleUnmonitorService,
             return false;
         }
 
-        // The single is monitored here, so a standing plugin Unmonitor row means the user
-        // re-monitored it and its UserRemonitor row is missing; it is protected the same way.
+        // The single is confirmed monitored here, so a standing plugin Unmonitor row means the
+        // user re-monitored it and its UserRemonitor row is missing; it is protected the same way.
+        var monitoredNow = persisted?.Monitored ?? single.Monitored;
         var provenance = _historyRecorder.GetProvenance(single.Id);
-        if (provenance.ProtectsRelease(single.Monitored))
+        if (provenance.ProtectsRelease(monitoredNow))
         {
             _logger.Info(
                 "UniqueSingles eager keep: user re-monitored this single after the plugin unmonitored it. artistId={0} artist='{1}' singleId={2} single='{3}' provenance={4} reason=user-remonitored",
@@ -628,6 +666,28 @@ public class EagerSingleUnmonitorService : IEagerSingleUnmonitorService,
 
         var old = message!.OldAlbum;
         return ReferenceEquals(old, album) || (old != null && !old.Monitored);
+    }
+
+    private bool TryReloadPersistedAlbum(Artist? artist, Album single, string trigger, out Album? persisted)
+    {
+        try
+        {
+            persisted = _albumService.GetAlbum(single.Id);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            persisted = null;
+            _logger.Warn(
+                ex,
+                "UniqueSingles eager skip: failed to reload persisted album state. artistId={0} artist='{1}' singleId={2} single='{3}' trigger={4} reason=album-reload-failed",
+                artist?.Id,
+                artist?.Name,
+                single.Id,
+                single.Title,
+                trigger);
+            return false;
+        }
     }
 
     private static bool IsSingle(Album album)

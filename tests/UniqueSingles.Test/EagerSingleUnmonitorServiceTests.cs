@@ -648,7 +648,8 @@ public class EagerSingleUnmonitorServiceTests
         // its audit row. Lookups are reads; nothing else was invoked (doubles throw on
         // unused mutating members).
         Assert.Equal(new[] { (single.Id, false) }, albumService.SetMonitoredCalls);
-        Assert.Empty(albumService.AllLibraryLookupCalls); // no GetAlbum/GetArtistAlbumsWithFiles calls
+        Assert.Equal(new[] { single.Id }, albumService.AlbumLookupIds); // single-album DB re-read (#76)
+        Assert.Empty(albumService.AllLibraryLookupCalls); // no GetArtistAlbumsWithFiles calls
         Assert.Equal(new[] { single.Id, album.Id }, trackService.AlbumLookupIds); // candidate + comparison reads only
         Assert.Single(historyRecorder.Unmonitors);
     }
@@ -845,6 +846,151 @@ public class EagerSingleUnmonitorServiceTests
         Assert.Empty(albumService.SetMonitoredCalls);
     }
 
+    // ── Stale in-memory Album instances (#76) ────────────────────────────────
+
+    [Fact]
+    public void AlbumUpdatedEvent_ThenStaleAlbumInfoRefreshedEvent_SyncsMonitoredAndDoesNotLogFalseUserRemonitor()
+    {
+        // Reproduces live production #76: RefreshAlbumService fires AlbumUpdatedEvent first and
+        // UniqueSingles persists Monitored=false + PluginUnmonitored; ~1.4-2.1s later
+        // RefreshArtistService fires AlbumInfoRefreshedEvent carrying a stale in-memory Album
+        // instance whose Monitored flag is still true.
+        var artist = Artist();
+        var album = DownloadedAlbum();
+        var persistedSingle = Single(200, "Healmode", monitored: true);
+        var updatedSingle = Single(200, "Healmode", monitored: true);
+        updatedSingle.Artist = artist;
+        var staleRefreshedSingle = Single(200, "Healmode", monitored: true);
+        staleRefreshedSingle.Artist = artist;
+
+        var albumService = new RecordingAlbumService(album, persistedSingle);
+        var trackService = new RecordingTrackService()
+            .WithTracks(album.Id, Track("Healmode", 180000, "shared-recording-mbid", fileId: 11))
+            .WithTracks(persistedSingle.Id, Track("Healmode", 180000, "shared-recording-mbid", fileId: 0));
+        var historyRecorder = new RecordingHistoryRecorder();
+        using var logger = new TestLogger();
+        var service = CreateService(albumService, trackService, historyRecorder, artist, new(), new(), logger: logger);
+
+        // Step 1: RefreshAlbumService fires AlbumUpdatedEvent -> unmonitors and records PluginUnmonitored.
+        service.Handle(new AlbumUpdatedEvent(updatedSingle));
+
+        Assert.False(updatedSingle.Monitored);
+        Assert.False(persistedSingle.Monitored);
+        Assert.Equal(new[] { (persistedSingle.Id, false) }, albumService.SetMonitoredCalls);
+        Assert.Equal(UnmonitorProvenance.PluginUnmonitored, historyRecorder.GetProvenance(persistedSingle.Id));
+
+        // Step 2: RefreshArtistService fires AlbumInfoRefreshedEvent with its stale Monitored=true instance.
+        trackService.AlbumLookupIds.Clear();
+        albumService.ArtistAlbumLookupIds.Clear();
+        service.Handle(new AlbumInfoRefreshedEvent(
+            artist,
+            new List<Album> { staleRefreshedSingle },
+            new List<Album>(),
+            new List<Album>()));
+
+        Assert.False(staleRefreshedSingle.Monitored);
+        Assert.Single(albumService.SetMonitoredCalls);
+        Assert.Single(historyRecorder.Unmonitors);
+        Assert.Empty(trackService.AlbumLookupIds);
+        Assert.Empty(albumService.ArtistAlbumLookupIds);
+        Assert.False(logger.HasMessageContaining("reason=user-remonitored"));
+        Assert.True(logger.HasLogAtLevel("Debug", "reason=already-unmonitored-in-db"));
+    }
+
+    [Fact]
+    public void AlbumInfoRefreshedEvent_GenuineUserRemonitorInDb_StaysProtectedAndLogsUserRemonitored()
+    {
+        // When the persisted DB album genuinely has Monitored=true alongside standing
+        // PluginUnmonitored provenance, the release MUST still be protected and log user-remonitored.
+        var artist = Artist();
+        var album = DownloadedAlbum();
+        var single = Single(200, "Healmode", monitored: true);
+        var albumService = new RecordingAlbumService(album, single);
+        var trackService = new RecordingTrackService()
+            .WithTracks(album.Id, Track("Healmode", 180000, "shared-recording-mbid", fileId: 11))
+            .WithTracks(single.Id, Track("Healmode", 180000, "shared-recording-mbid", fileId: 0));
+        var historyRecorder = new RecordingHistoryRecorder();
+        historyRecorder.Provenance[single.Id] = UnmonitorProvenance.PluginUnmonitored;
+        using var logger = new TestLogger();
+        var service = CreateService(albumService, trackService, historyRecorder, artist, new(), new(), logger: logger);
+
+        service.Handle(new AlbumInfoRefreshedEvent(artist, new List<Album> { single }, new List<Album>(), new List<Album>()));
+
+        Assert.True(single.Monitored);
+        Assert.Empty(albumService.SetMonitoredCalls);
+        Assert.Empty(historyRecorder.Unmonitors);
+        Assert.True(logger.HasLogAtLevel("Info", "reason=user-remonitored"));
+    }
+
+    [Fact]
+    public void TryUnmonitorIfRedundant_GetAlbumReturnsNull_FallsBackToInMemoryMonitored()
+    {
+        var artist = Artist();
+        var album = DownloadedAlbum();
+        var single = Single(200, "Hit Single", monitored: true);
+        var (albumService, _, historyRecorder, service) = Setup(
+            artist, album, single,
+            albumTracks: new[] { Track("Hit", 180000, "shared-recording-mbid", fileId: 11) },
+            singleTracks: new[] { Track("Hit", 180000, "shared-recording-mbid", fileId: 0) });
+        albumService.ReturnNullOnGetAlbum = true;
+
+        var unmonitored = service.TryUnmonitorIfRedundant(artist, single, "metadata-refresh", new UniqueSinglesSettings().ToCleanupOptions());
+
+        Assert.True(unmonitored);
+        Assert.False(single.Monitored);
+        Assert.Equal(new[] { (single.Id, false) }, albumService.SetMonitoredCalls);
+        Assert.Single(historyRecorder.Unmonitors);
+    }
+
+    [Fact]
+    public void TryUnmonitorIfRedundant_GetAlbumThrows_FailsSafeKeepsMonitored()
+    {
+        var artist = Artist();
+        var album = DownloadedAlbum();
+        var single = Single(200, "Hit Single", monitored: true);
+        var albumService = new RecordingAlbumService(album, single) { ThrowOnGetAlbum = true };
+        var trackService = new RecordingTrackService()
+            .WithTracks(album.Id, Track("Hit", 180000, "shared-recording-mbid", fileId: 11))
+            .WithTracks(single.Id, Track("Hit", 180000, "shared-recording-mbid", fileId: 0));
+        var historyRecorder = new RecordingHistoryRecorder();
+        using var logger = new TestLogger();
+        var service = CreateService(albumService, trackService, historyRecorder, artist, new(), new(), logger: logger);
+
+        var unmonitored = service.TryUnmonitorIfRedundant(artist, single, "metadata-refresh", new UniqueSinglesSettings().ToCleanupOptions());
+
+        Assert.False(unmonitored);
+        Assert.True(single.Monitored);
+        Assert.Empty(albumService.SetMonitoredCalls);
+        Assert.Empty(historyRecorder.Unmonitors);
+        Assert.True(logger.HasLogAtLevel("Warn", "reason=album-reload-failed"));
+    }
+
+    [Fact]
+    public void AlbumEditedEvent_StaleMonitoredTrueWhenDbUnmonitored_SyncsWithoutRecordingUserRemonitor()
+    {
+        var artist = Artist();
+        var album = DownloadedAlbum();
+        var persistedSingle = Single(200, "Hit Single", monitored: false);
+        var staleEditedSingle = Single(200, "Hit Single", monitored: true);
+        staleEditedSingle.Artist = artist;
+        var albumService = new RecordingAlbumService(album, persistedSingle);
+        var trackService = new RecordingTrackService()
+            .WithTracks(album.Id, Track("Hit", 180000, "shared-recording-mbid", fileId: 11))
+            .WithTracks(persistedSingle.Id, Track("Hit", 180000, "shared-recording-mbid", fileId: 0));
+        var historyRecorder = new RecordingHistoryRecorder();
+        historyRecorder.Provenance[persistedSingle.Id] = UnmonitorProvenance.PluginUnmonitored;
+        using var logger = new TestLogger();
+        var service = CreateService(albumService, trackService, historyRecorder, artist, new(), new(), logger: logger);
+
+        service.Handle(new AlbumEditedEvent(staleEditedSingle, staleEditedSingle));
+
+        Assert.False(staleEditedSingle.Monitored);
+        Assert.Empty(historyRecorder.UserRemonitors);
+        Assert.Empty(albumService.SetMonitoredCalls);
+        Assert.Equal(UnmonitorProvenance.PluginUnmonitored, historyRecorder.GetProvenance(persistedSingle.Id));
+        Assert.True(logger.HasLogAtLevel("Debug", "reason=already-unmonitored-in-db"));
+    }
+
     // ── Test seams ───────────────────────────────────────────────────────────
 
     private static (RecordingAlbumService AlbumService, RecordingTrackService TrackService, RecordingHistoryRecorder HistoryRecorder, EagerSingleUnmonitorService Service) Setup(
@@ -885,9 +1031,10 @@ public class EagerSingleUnmonitorServiceTests
         List<NotificationDefinition> notificationDefinitions,
         List<MetadataDefinition> metadataDefinitions,
         bool throwOnGetArtist = false,
-        IInFlightReleaseProbe? inFlightProbe = null)
+        IInFlightReleaseProbe? inFlightProbe = null,
+        TestLogger? logger = null)
     {
-        var logger = new TestLogger();
+        var effectiveLogger = logger ?? new TestLogger();
         var notificationFactory = new StubNotificationFactory(notificationDefinitions);
         var metadataFactory = DispatchProxy.Create<IMetadataFactory, MetadataFactoryProxy>();
         ((MetadataFactoryProxy)(object)metadataFactory).Definitions = metadataDefinitions;
@@ -900,7 +1047,7 @@ public class EagerSingleUnmonitorServiceTests
             inFlightProbe ?? new SingleCleanupServiceTests.StubInFlightProbe(),
             new Lazy<INotificationFactory>(() => notificationFactory),
             new Lazy<IMetadataFactory>(() => metadataFactory),
-            logger.Logger);
+            effectiveLogger.Logger);
     }
 
     private static Artist Artist() => new() { Id = 42, Name = "Kim Petras", Monitored = true };
@@ -1004,13 +1151,26 @@ public class EagerSingleUnmonitorServiceTests
         }
 
         public bool ThrowOnSetAlbumMonitored { get; set; }
+        public bool ThrowOnGetAlbum { get; set; }
+        public bool ReturnNullOnGetAlbum { get; set; }
+        public List<int> AlbumLookupIds { get; } = new();
         public List<int> ArtistAlbumLookupIds { get; } = new();
         public List<int> AllLibraryLookupCalls { get; } = new();
         public List<(int AlbumId, bool Monitored)> SetMonitoredCalls { get; } = new();
 
         public Album GetAlbum(int albumId)
         {
-            AllLibraryLookupCalls.Add(albumId);
+            AlbumLookupIds.Add(albumId);
+            if (ThrowOnGetAlbum)
+            {
+                throw new InvalidOperationException("album lookup failed");
+            }
+
+            if (ReturnNullOnGetAlbum)
+            {
+                return null!;
+            }
+
             return _albums.Single(a => a.Id == albumId);
         }
 
@@ -1048,6 +1208,12 @@ public class EagerSingleUnmonitorServiceTests
             if (ThrowOnSetAlbumMonitored)
             {
                 throw new InvalidOperationException("unmonitor failed");
+            }
+
+            var stored = _albums.FirstOrDefault(a => a.Id == albumId);
+            if (stored != null)
+            {
+                stored.Monitored = monitored;
             }
         }
 
@@ -1169,6 +1335,7 @@ public class EagerSingleUnmonitorServiceTests
             }
 
             Unmonitors.Add((artist.Id, single.Id, reason));
+            Provenance[single.Id] = UnmonitorProvenance.PluginUnmonitored;
             return true;
         }
 
@@ -1177,6 +1344,13 @@ public class EagerSingleUnmonitorServiceTests
             // A reverted unmonitor leaves no live Unmonitor row.
             Reverted.Add(single.Id);
             Unmonitors.RemoveAll(u => u.AlbumId == single.Id);
+            Provenance[single.Id] = UnmonitorProvenance.None;
+            return true;
+        }
+
+        public bool RecordProtectionCleared(Artist? artist, Album single, string reason)
+        {
+            Provenance[single.Id] = UnmonitorProvenance.None;
             return true;
         }
 
@@ -1253,6 +1427,14 @@ public class EagerSingleUnmonitorServiceTests
         {
             _factory.Flush();
             return _target.Logs.Any(log => log.Contains(substring, StringComparison.OrdinalIgnoreCase));
+        }
+
+        public bool HasLogAtLevel(string level, string substring)
+        {
+            _factory.Flush();
+            return _target.Logs.Any(log =>
+                log.StartsWith(level + "|", StringComparison.OrdinalIgnoreCase)
+                && log.Contains(substring, StringComparison.OrdinalIgnoreCase));
         }
 
         public void Dispose()
